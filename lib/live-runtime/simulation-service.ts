@@ -183,6 +183,194 @@ async function loadCanonicalSurpriseCandidates(
   >;
 }
 
+/**
+ * R99-S75-R3: reuse only a fully traceable, version-compatible final UI.
+ * All read errors, missing lineage and malformed material fall back to the
+ * existing five-builder path. No database writes occur in this probe.
+ */
+type ReusableSimulationRow = {
+  id: string;
+  league_round_id: string;
+  calculation_run_id: string;
+  simulation_version: number;
+  engine_version: string;
+  snapshot_schema_version: number;
+  status: string;
+  publishable: boolean;
+  input_hash: string | null;
+  output_hash: string | null;
+  simulation_hash: string | null;
+  digital_twin: unknown;
+};
+
+type ReusableBuilderRow = {
+  builder_name: string;
+  builder_version: string;
+  builder_order: number;
+  required: boolean;
+  status: string;
+  input_hash: string | null;
+  output_hash: string | null;
+};
+
+const FINAL_BUILDER_CONTRACT = [
+  ["PointsPreviewBuilder", "points-preview-v1", 1],
+  ["FantacalcioPreviewBuilder", "fantacalcio-preview-v1", 2],
+  ["OneToOnePreviewBuilder", "one-to-one-preview-v1", 3],
+  ["StandingsPreviewBuilder", "standings-preview-v1", 4],
+  ["UISnapshotBuilder", "ui-snapshot-v1", 50],
+] as const;
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function isHash(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+async function tryReuseFinalUiSimulation(
+  client: SupabaseClient,
+  calculation: CalculationRunRpcRow,
+  versions: SimulationPipelineVersions,
+): Promise<RebuiltLeagueRoundSimulation | null> {
+  try {
+    if (!isUuid(calculation.calculation_run_id) ||
+        !isUuid(calculation.league_round_id)) return null;
+
+    // No .single(): older, valid candidates may coexist with superseded rows.
+    const { data: candidates, error: candidateError } = await client
+      .from("round_simulations")
+      .select("id,league_round_id,calculation_run_id,simulation_version,engine_version,snapshot_schema_version,status,publishable,input_hash,output_hash,simulation_hash,digital_twin")
+      .eq("league_round_id", calculation.league_round_id)
+      .eq("calculation_run_id", calculation.calculation_run_id)
+      .eq("engine_version", versions.ui)
+      .eq("status", "preview_ready")
+      .eq("publishable", true)
+      .order("simulation_version", { ascending: false })
+      .limit(5);
+    if (candidateError || !candidates?.length) return null;
+
+    // Resolution version is part of the cache identity, not merely metadata.
+    const { data: run, error: runError } = await client
+      .from("round_calculation_runs")
+      .select("id,league_round_id,engine_version,input_hash,output_hash")
+      .eq("id", calculation.calculation_run_id)
+      .single();
+    if (runError || !run || run.league_round_id !== calculation.league_round_id ||
+        run.engine_version !== versions.resolution ||
+        run.input_hash !== calculation.input_hash ||
+        run.output_hash !== calculation.output_hash ||
+        !isHash(run.input_hash) || !isHash(run.output_hash)) return null;
+
+    for (const candidate of candidates as ReusableSimulationRow[]) {
+      if (!isUuid(candidate.id) || candidate.snapshot_schema_version !== 1 ||
+          candidate.status !== "preview_ready" || candidate.publishable !== true ||
+          candidate.league_round_id !== calculation.league_round_id ||
+          candidate.calculation_run_id !== calculation.calculation_run_id ||
+          candidate.engine_version !== versions.ui ||
+          !Number.isSafeInteger(candidate.simulation_version) ||
+          candidate.simulation_version < 1 ||
+          !isHash(candidate.input_hash) || !isHash(candidate.output_hash) ||
+          !isHash(candidate.simulation_hash)) continue;
+
+      const twin = asObject(candidate.digital_twin);
+      const manifest = asObject(twin?.manifest);
+      const uiSnapshot = asObject(twin?.ui_snapshot);
+      const standingsPreview = asObject(twin?.standings_preview);
+      if (!twin || !manifest || !uiSnapshot || !standingsPreview ||
+          !asObject(twin.points_preview) ||
+          !asObject(twin.fantacalcio_preview) ||
+          !asObject(twin.one_to_one_preview) ||
+          !Array.isArray(twin.matches) || twin.matches.length === 0 ||
+          !Array.isArray(twin.members) || twin.members.length === 0) continue;
+
+      const standingsId = manifest.source_simulation_id;
+      const pointsId = standingsPreview.points_source_simulation_id;
+      const fantacalcioId = standingsPreview.fantacalcio_source_simulation_id;
+      const oneToOneId = standingsPreview.one_to_one_source_simulation_id;
+      const ids = [pointsId, fantacalcioId, oneToOneId, standingsId];
+      if (!ids.every(isUuid) || new Set(ids).size !== 4 ||
+          manifest.simulation_id !== candidate.id ||
+          manifest.simulation_version !== candidate.simulation_version ||
+          manifest.engine_version !== versions.ui ||
+          !isHash(manifest.source_simulation_hash) ||
+          !isHash(manifest.ui_snapshot_hash) ||
+          uiSnapshot.builder !== "UISnapshotBuilder" ||
+          uiSnapshot.builder_version !== "ui-snapshot-v1" ||
+          uiSnapshot.source_simulation_id !== standingsId ||
+          standingsPreview.builder !== "StandingsPreviewBuilder" ||
+          standingsPreview.builder_version !== "standings-preview-v1") continue;
+
+      const { data: builderRows, error: buildersError } = await client
+        .from("round_simulation_builder_runs")
+        .select("builder_name,builder_version,builder_order,required,status,input_hash,output_hash")
+        .eq("simulation_id", candidate.id);
+      if (buildersError || !builderRows || builderRows.length !== 5) continue;
+      const builders = new Map(
+        (builderRows as ReusableBuilderRow[]).map(row => [row.builder_name, row]),
+      );
+      if (builders.size !== 5 || !FINAL_BUILDER_CONTRACT.every(
+        ([name, version, order]) => {
+          const row = builders.get(name);
+          return row?.builder_version === version &&
+            row.builder_order === order &&
+            row.required === (name !== "FantacalcioPreviewBuilder" && name !== "OneToOnePreviewBuilder") &&
+            row.status === "completed" &&
+            isHash(row.input_hash) && isHash(row.output_hash);
+        },
+      ) || builders.get("UISnapshotBuilder")?.input_hash !== candidate.input_hash ||
+          builders.get("UISnapshotBuilder")?.output_hash !== manifest.ui_snapshot_hash) continue;
+
+      const { data: lineageRows, error: lineageError } = await client
+        .from("round_simulations")
+        .select("id,league_round_id,calculation_run_id,engine_version,status,simulation_hash")
+        .in("id", ids as string[]);
+      if (lineageError || !lineageRows || lineageRows.length !== 4) continue;
+      const lineage = new Map(lineageRows.map(row => [row.id, row]));
+      if (lineage.size !== 4) continue;
+      const expected: Array<[unknown, string]> = [
+        [pointsId, versions.points],
+        [fantacalcioId, versions.fantacalcio],
+        [oneToOneId, versions.oneToOne],
+        [standingsId, versions.standings],
+      ];
+      if (!expected.every(([id, version]) => {
+        const row = lineage.get(id as string);
+        return row?.engine_version === version &&
+          row.league_round_id === calculation.league_round_id &&
+          row.calculation_run_id === calculation.calculation_run_id &&
+          ["preview_ready", "preview_invalidated", "awaiting_certification", "certified"].includes(row.status) &&
+          isHash(row.simulation_hash);
+      }) || lineage.get(standingsId as string)?.simulation_hash !==
+          manifest.source_simulation_hash) continue;
+
+      return {
+        leagueRoundId: calculation.league_round_id,
+        calculationRunId: calculation.calculation_run_id,
+        pointsSimulationId: pointsId as string,
+        fantacalcioSimulationId: fantacalcioId as string,
+        oneToOneSimulationId: oneToOneId as string,
+        standingsSimulationId: standingsId as string,
+        uiSimulationId: candidate.id,
+        uiSimulationVersion: candidate.simulation_version,
+        uiSimulationHash: candidate.simulation_hash as string,
+        digitalTwin: twin,
+      };
+    }
+  } catch {
+    // Optional optimization: query/shape failures cannot suppress the real build.
+  }
+  return null;
+}
+
 export async function rebuildLeagueRoundSimulation(
   client: SupabaseClient,
   input: {
@@ -203,9 +391,27 @@ export async function rebuildLeagueRoundSimulation(
       input.leagueRoundId,
     );
 
+  // R99-S76-R6: opt-in only. The default path remains the certified M370 RPC.
+  // This flag is server-side; never enable before deploying and ACL-testing
+  // the service_role-only wrapper and H2-v2 database implementation.
+  // R99-S76-R30: mandatory single-round canary. A missing/invalid UUID
+  // keeps all workers on the certified public RPC, even with flag=on.
+  const h2CanaryRoundId =
+    process.env.FANTAGOL_R99_H2_CANARY_LEAGUE_ROUND_ID?.trim().toLowerCase();
+  const h2CanaryValid =
+    h2CanaryRoundId != null &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(h2CanaryRoundId);
+  const calculationRpcName =
+    process.env.FANTAGOL_R99_H2_WORKER_ENABLED === "on" &&
+    h2CanaryValid &&
+    input.leagueRoundId.toLowerCase() === h2CanaryRoundId &&
+    input.createdByMemberId == null
+      ? "build_points_pure_calculation_run_h2_worker_rpc"
+      : "build_points_pure_calculation_run_rpc";
+
   const calculationRows = await callRuntimeRpc<CalculationRunRpcRow>(
     client,
-    "build_points_pure_calculation_run_rpc",
+    calculationRpcName,
     {
       p_league_round_id: input.leagueRoundId,
       p_surprise_candidates: surpriseCandidates,
@@ -213,10 +419,15 @@ export async function rebuildLeagueRoundSimulation(
       p_created_by_member_id: input.createdByMemberId ?? null,
     },
   );
+  // Deliberately no retry/fallback on an RPC error: writes may already
+  // have happened in the remote transaction; fail closed rather than duplicate.
   const calculation = requireSingleRpcRow(
     calculationRows,
-    "build_points_pure_calculation_run_rpc",
+    calculationRpcName,
   );
+
+  const reusable = await tryReuseFinalUiSimulation(client, calculation, versions);
+  if (reusable) return reusable;
 
   const points = await callSingleSimulationRpc(
     client,
